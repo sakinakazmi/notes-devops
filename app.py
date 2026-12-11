@@ -27,7 +27,8 @@ PAGE = """
   <button type="submit">Add</button>
 </form>
 <h3>Saved notes ({{ notes|length }})</h3>
-<ul>{% for n in notes %}<li>{{ n[1] }} <small>({{ n[2] }})</small></li>{% endfor %}</ul>
+<ul>{% for n in notes %}<li class="note"><span class="note-text">{{ n[1] }}</span> <small>({{ n[2] }})</small>
+  <form method="post" action="/delete/{{ n[0] }}" style="display:inline"><button type="submit" class="delete">Delete</button></form></li>{% endfor %}</ul>
 """
 
 
@@ -73,6 +74,15 @@ def add():
     return redirect("/")
 
 
+@app.route("/delete/<int:note_id>", methods=["POST"])
+def delete(note_id):
+    conn = get_conn()
+    with conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM notes WHERE id = %s", (note_id,))
+    conn.close()
+    return redirect("/")
+
+
 @app.route("/health")
 def health():
     conn = get_conn(retries=3)
@@ -87,4 +97,3 @@ init_db()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
-    # trigger test

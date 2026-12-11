@@ -1,21 +1,13 @@
-// Returns the GitHub login that triggered this build ("" if not started by a push)
-def getPusher() {
-    def pusher = ''
-    for (cause in currentBuild.getBuildCauses()) {
-        def d = cause.shortDescription ?: ''
-        if (d.contains('GitHub push by ')) {
-            pusher = d.split('GitHub push by ')[1].trim()
-        }
-    }
-    return pusher
-}
-
+// Every push: deploy the app -> run the Selenium tests in Docker -> email the result
+// to the author of the pushed commit. No email address is written in this file.
 pipeline {
     agent any
 
     options {
         timestamps()
         disableConcurrentBuilds()
+        skipDefaultCheckout()
+        timeout(time: 20, unit: 'MINUTES')
     }
 
     triggers {
@@ -23,30 +15,28 @@ pipeline {
     }
 
     environment {
-        COMPOSE_FILE = 'docker-compose.ci.yml'
-        PROJECT      = 'notes-ci'
+        CI_COMPOSE = 'docker-compose.ci.yml'
+        PROJECT    = 'notes-ci'
+        TEST_REPO  = 'https://github.com/sakinakazmi/notes-devops-tests.git'
     }
 
     stages {
         stage('Checkout') {
             steps {
                 checkout scm
-            }
-        }
-
-        stage('Syntax check (Docker Pipeline)') {
-            steps {
+                sh 'rm -rf results && mkdir results'
                 script {
-                    docker.image('python:3.11-slim').inside {
-                        sh 'python -m py_compile app.py'
-                    }
+                    // Who pushed? Read it from the commit itself.
+                    env.PUSHER_NAME  = sh(script: 'git log -1 --format=%an', returnStdout: true).trim()
+                    env.PUSHER_EMAIL = sh(script: 'git log -1 --format=%ae', returnStdout: true).trim()
+                    env.COMMIT_TITLE = sh(script: 'git log -1 --format=%s', returnStdout: true).trim()
                 }
             }
         }
 
-        stage('Build and deploy') {
+        stage('Deploy') {
             steps {
-                sh 'docker compose -p $PROJECT -f $COMPOSE_FILE up -d --force-recreate'
+                sh 'docker compose -p $PROJECT -f $CI_COMPOSE up -d --force-recreate'
             }
         }
 
@@ -60,9 +50,31 @@ pipeline {
                         fi
                         sleep 5
                     done
-                    docker compose -p $PROJECT -f $COMPOSE_FILE logs --tail=50
+                    docker compose -p $PROJECT -f $CI_COMPOSE logs --tail=50
                     exit 1
                 '''
+            }
+        }
+
+        stage('Test') {
+            steps {
+                dir('tests-repo') {
+                    git branch: 'main', url: env.TEST_REPO, poll: false, changelog: false
+                }
+                sh '''
+                    docker build -t notes-tests tests-repo
+                    docker run --rm --shm-size=1g \
+                        --network ${PROJECT}_default \
+                        -u "$(id -u):$(id -g)" \
+                        -e BASE_URL=http://web-ci:5000 \
+                        -v "$WORKSPACE/results:/results" \
+                        notes-tests
+                '''
+            }
+            post {
+                always {
+                    junit testResults: 'results/results.xml', allowEmptyResults: true
+                }
             }
         }
     }
@@ -70,23 +82,30 @@ pipeline {
     post {
         always {
             script {
-                def owner      = 'sakinakazmi'
-                def collab     = 'qasimalik@gmail.com'
-                def ownerEmail = 'sakinaabbas2017@gmail.com'
-                def pusher     = getPusher()
+                def email = env.PUSHER_EMAIL ?: ''
+                if (!email.contains('@') || email.endsWith('noreply.github.com')) {
+                    echo "No usable email address in the commit ('${email}'), so no email was sent."
+                } else {
+                    def results = fileExists('results/summary.txt')
+                        ? readFile('results/summary.txt')
+                        : 'The tests did not run. Please see the attached build log.'
+                    emailext(
+                        to: email,
+                        subject: "[${currentBuild.currentResult}] ${env.JOB_NAME} build #${env.BUILD_NUMBER} - Selenium test results",
+                        mimeType: 'text/plain',
+                        attachLog: true,
+                        body: """Hello ${env.PUSHER_NAME},
 
-                // Owner always gets the result. If someone else (the collaborator) pushed,
-                // the result is also emailed to the collaborator.
-                def recipients = ownerEmail
-                if (pusher && pusher != owner) {
-                    recipients = ownerEmail + ',' + collab
+Your push was deployed and tested.
+
+Commit : ${env.COMMIT_TITLE}
+Result : ${currentBuild.currentResult}
+Build  : ${env.BUILD_URL}
+
+${results}
+"""
+                    )
                 }
-
-                emailext(
-                    subject: '$PROJECT_NAME - Build #$BUILD_NUMBER - $BUILD_STATUS',
-                    body: 'Pushed by: ' + (pusher ?: 'manual run') + '\nBuild result: $BUILD_STATUS\nJob: $PROJECT_NAME\nBuild: #$BUILD_NUMBER\nURL: $BUILD_URL\n\nChanges:\n${CHANGES}\n\nLog (last lines):\n${BUILD_LOG, maxLines=40}',
-                    to: recipients
-                )
             }
         }
     }
