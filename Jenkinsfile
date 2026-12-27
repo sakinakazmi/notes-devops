@@ -32,14 +32,15 @@ pipeline {
 
         stage('Build image') {
             steps {
-                sh 'docker build -t "$IMAGE:$TAG" .'
+                // k3s is the tag named in k8s/web-deployment.yaml, so it always points to the newest build
+                sh 'docker build -t "$IMAGE:$TAG" -t "$IMAGE:k3s" .'
             }
         }
 
         stage('Push to Docker Hub') {
             steps {
                 retry(3) {
-                    sh 'docker push "$IMAGE:$TAG"'
+                    sh 'docker push "$IMAGE:$TAG" && docker push "$IMAGE:k3s"'
                 }
             }
         }
