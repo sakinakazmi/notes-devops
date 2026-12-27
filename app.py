@@ -1,5 +1,7 @@
 import os
+import socket
 import time
+
 import psycopg2
 from flask import Flask, request, redirect, render_template_string, jsonify
 
@@ -10,7 +12,21 @@ DB = dict(
     dbname=os.getenv("DB_NAME", "notesdb"),
     user=os.getenv("DB_USER", "notes"),
     password=os.getenv("DB_PASSWORD", "notes_pass"),
+    connect_timeout=3,
 )
+
+
+def read_response_delay():
+    """Seconds the home page waits before responding (the RESPONSE_DELAY file)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RESPONSE_DELAY")
+    try:
+        with open(path) as f:
+            return max(0.0, float(f.read().strip()))
+    except (OSError, ValueError):
+        return 0.0
+
+
+RESPONSE_DELAY = read_response_delay()
 
 PAGE = """
 <!doctype html>
@@ -22,6 +38,7 @@ PAGE = """
 </style>
 <h1>Notes App</h1>
 <p>Student: <b>Sakina Abbas</b> | FA23-BDS-055 | Environment: <b>{{ env }}</b></p>
+<p><small>Served by pod <b>{{ pod }}</b> on node <b>{{ node }}</b> | Response delay: {{ delay }} s</small></p>
 <form method="post" action="/add">
   <input type="text" name="content" placeholder="Write a note" required>
   <button type="submit">Add</button>
@@ -32,18 +49,21 @@ PAGE = """
 """
 
 
-def get_conn(retries=30):
-    for _ in range(retries):
+def get_conn(retries=1):
+    for attempt in range(1, retries + 1):
         try:
             return psycopg2.connect(**DB)
         except psycopg2.OperationalError:
+            if attempt == retries:
+                raise
             time.sleep(2)
-    raise RuntimeError("database not reachable")
 
 
 def init_db():
-    conn = get_conn()
+    conn = get_conn(retries=30)
     with conn, conn.cursor() as cur:
+        # Several pods can start together; the lock lets one create the table at a time.
+        cur.execute("SELECT pg_advisory_xact_lock(1)")
         cur.execute(
             "CREATE TABLE IF NOT EXISTS notes ("
             "id SERIAL PRIMARY KEY, content TEXT NOT NULL, "
@@ -52,15 +72,28 @@ def init_db():
     conn.close()
 
 
+@app.errorhandler(psycopg2.OperationalError)
+def database_down(error):
+    return "The database is not reachable right now.", 503
+
+
 @app.route("/")
 def index():
+    time.sleep(RESPONSE_DELAY)
     conn = get_conn()
     with conn, conn.cursor() as cur:
         cur.execute("SELECT id, content, to_char(created_at,'YYYY-MM-DD HH24:MI') "
                     "FROM notes ORDER BY id DESC")
         notes = cur.fetchall()
     conn.close()
-    return render_template_string(PAGE, notes=notes, env=os.getenv("APP_ENV", "Part I"))
+    return render_template_string(
+        PAGE,
+        notes=notes,
+        env=os.getenv("APP_ENV", "Part I"),
+        pod=socket.gethostname(),
+        node=os.getenv("NODE_NAME", "local"),
+        delay=RESPONSE_DELAY,
+    )
 
 
 @app.route("/add", methods=["POST"])
@@ -83,9 +116,14 @@ def delete(note_id):
     return redirect("/")
 
 
+@app.route("/live")
+def live():
+    return "ok"
+
+
 @app.route("/health")
 def health():
-    conn = get_conn(retries=3)
+    conn = get_conn()
     with conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM notes")
         count = cur.fetchone()[0]

@@ -1,0 +1,55 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    student: FA23-BDS-055
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['__MASTER_IP__:9093']
+
+scrape_configs:
+  # CPU, memory, disk and network of both machines
+  - job_name: node
+    static_configs:
+      - targets: ['__MASTER_IP__:9100']
+        labels:
+          node: master
+      - targets: ['__WORKER_IP__:9100']
+        labels:
+          node: worker
+
+  # Home page of the web application, over HTTP
+  - job_name: blackbox-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ['http://__MASTER_IP__:30080/']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: __MASTER_IP__:9115
+
+  # Database server, over TCP
+  - job_name: blackbox-tcp
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets: ['__MASTER_IP__:30432']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: __MASTER_IP__:9115
